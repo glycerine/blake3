@@ -191,6 +191,28 @@ func HashFile2(
 	}
 	lastSeg := make([]byte, lastSegSz)
 
+	// Every worker reads the one descriptor fd with ReadAt (safe for
+	// concurrent use). Reopening path in each worker could hash a mix of
+	// two files when path is renamed over mid-hash, and a failed reopen
+	// (file removed, out of descriptors) panicked in a worker goroutine
+	// that no caller can recover. A failed read is the first error
+	// recorded: the workers drain their remaining jobs and HashFile2
+	// returns it.
+	var errMu sync.Mutex
+	var workErr error
+	setErr := func(err error) {
+		errMu.Lock()
+		if workErr == nil {
+			workErr = err
+		}
+		errMu.Unlock()
+	}
+	failed := func() bool {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return workErr != nil
+	}
+
 	nW := int(nWorkers)
 	for worker := 0; worker < nW; worker++ {
 
@@ -198,10 +220,6 @@ func HashFile2(
 			defer func() {
 				wg.Done()
 			}()
-
-			f, err := os.OpenFile(path, os.O_RDONLY, 0)
-			panicOn(err)
-			defer f.Close()
 
 			var job *job
 			var ok bool
@@ -212,21 +230,23 @@ func HashFile2(
 						return
 					}
 				}
-				f.Seek(job.beg, 0)
+				if failed() {
+					continue // drain
+				}
 				lenseg := job.endx - job.beg
 				if lenseg == 0 {
 					panic("lenseg should not be 0")
 				}
 
-				nr, err := io.ReadFull(f, buf[worker][:lenseg])
-				// either io.EOF (0 bytes) or
-				// io.ErrUnexpectedEOF (nr<lenseg) are problems.
-				panicOn(err)
-
-				if int64(nr) != lenseg {
-					panic(fmt.Sprintf("short read!?!: path = '%v'. "+
-						"expected = %v; got = %v; on worker=%v",
-						path, lenseg, nr, worker))
+				nr, err := fd.ReadAt(buf[worker][:lenseg], job.beg)
+				if err == io.EOF && int64(nr) == lenseg {
+					err = nil // ReadAt may report EOF with a full read at the end
+				}
+				if err != nil {
+					// a short read (the file shrank under us) or an I/O error
+					setErr(fmt.Errorf("blake3.HashFile2 %q: read %d bytes at %d: %w",
+						path, lenseg, job.beg, err))
+					continue
 				}
 
 				i := job.nodeK
@@ -282,6 +302,9 @@ func HashFile2(
 	// we have sent off njob = nNodes to be hashed
 	close(work)
 	wg.Wait()
+	if workErr != nil {
+		return nil, nil, workErr
+	}
 
 	// write into Hasher h
 	last = len(cvs) - 1
